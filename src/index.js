@@ -1660,7 +1660,88 @@ client.on(Events.MessageCreate, message => {
   }
 });
 
+// ---------- 画面読み上げ(PCの screen_reader.py から文字を受け取る) ----------
+const SCREEN_READER_SECRET = process.env.SCREEN_READER_SECRET || '';
+const SCREEN_READER_VOICE = process.env.SCREEN_READER_VOICE || '';
+const SCREEN_READER_MAX_BODY = 16 * 1024;
+
+function screenReaderVoiceId(guildId) {
+  const available = Object.values(state.voices).filter(v => v.enabled !== false);
+  if (SCREEN_READER_VOICE) {
+    // 「ずんだもん」または「ずんだもん/ノーマル」の形で指定できる
+    const [name, style] = SCREEN_READER_VOICE.split('/').map(s => s.trim());
+    const hit = available.find(v => v.name === name && (!style || v.style === style)) ||
+      available.find(v => v.name === name);
+    if (hit) return hit.id;
+  }
+  const g = guildSettings(guildId);
+  if (g.voice_id && getVoice(g.voice_id)) return g.voice_id;
+  const fast = available.find(v => v.engine_id === 'voicevox-fast') || available[0];
+  return fast ? fast.id : null;
+}
+
+function screenReaderTargets(guildId) {
+  if (guildId) return isConnected(guildId) ? [guildId] : [];
+  return Array.from(audioStates.keys()).filter(id => isConnected(id));
+}
+
+function secretMatches(header) {
+  if (!SCREEN_READER_SECRET) return false;
+  const given = Buffer.from(String(header || '').replace(/^Bearer\s+/i, ''));
+  const expected = Buffer.from(SCREEN_READER_SECRET);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+function handleScreenReader(req, res) {
+  const reply = (code, obj) => {
+    res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(obj));
+  };
+  if (!SCREEN_READER_SECRET) return reply(503, { ok: false, error: 'SCREEN_READER_SECRET が未設定です' });
+  if (!secretMatches(req.headers.authorization)) return reply(401, { ok: false, error: '合言葉が違います' });
+
+  let body = '';
+  let tooLarge = false;
+  req.setEncoding('utf8');
+  req.on('data', chunk => {
+    body += chunk;
+    if (body.length > SCREEN_READER_MAX_BODY) { tooLarge = true; req.destroy(); }
+  });
+  req.on('end', () => {
+    if (tooLarge) return reply(413, { ok: false, error: '文字が長すぎます' });
+    let data;
+    try { data = JSON.parse(body || '{}'); } catch { return reply(400, { ok: false, error: 'JSONが不正です' }); }
+
+    const raw = String(data.text || '').trim();
+    if (!raw) return reply(400, { ok: false, error: 'text が空です' });
+
+    const targets = screenReaderTargets(data.guildId ? String(data.guildId) : null);
+    if (!targets.length) return reply(409, { ok: false, error: 'BOTがボイスチャンネルに接続していません' });
+
+    const results = [];
+    for (const guildId of targets) {
+      const voiceId = screenReaderVoiceId(guildId);
+      if (!voiceId) { results.push({ guildId, ok: false, error: '声が見つかりません' }); continue; }
+      const g = guildSettings(guildId);
+      const text = composeChatMessage({
+        content: raw,
+        speakName: false,
+        dictionary: dictFor(guildId),
+        profile: process.env.TTS_READING_PROFILE || 'auto',
+        maxLength: MAX_TEXT_CHARS
+      });
+      const ok = !!text && queueMessage(guildId, voiceId, text, Number(g.speed || 1), Number(g.volume || 1), { prepared: true });
+      results.push({ guildId, ok });
+    }
+    console.log('[SCREEN] ' + raw.slice(0, 60) + ' -> ' + results.map(r => r.guildId + ':' + (r.ok ? 'ok' : 'ng')).join(','));
+    reply(200, { ok: results.some(r => r.ok), results });
+  });
+}
+
 const server = http.createServer((req, res) => {
+  if (req.method === 'POST' && req.url === '/api/speak') {
+    return handleScreenReader(req, res);
+  }
   if (req.url === '/health') {
     const payload = {
       ok: true,
